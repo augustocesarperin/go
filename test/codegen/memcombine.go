@@ -1464,6 +1464,32 @@ func dwloadConditional(p *[2]int64) (int64, int64) {
 	return x, p[1]
 }
 
+func dwloadConditionalField(p *struct{ a, b int64 }) (int64, int64) {
+	// arm64:"LDP \\(R0\\), \\(R0, R1\\)"
+	x := p.a
+	if x == 0 {
+		return x, 0
+	}
+	return x, p.b
+}
+
+// The second load must stay behind the bounds check. See issue 84164.
+
+func dwloadBoundsCheck(b []byte) (uint32, uint32) {
+	// arm64:-"LDPW"
+	return binary.LittleEndian.Uint32(b[0:4]), binary.LittleEndian.Uint32(b[4:8])
+}
+
+func dwloadLenCheck(s []int64) int64 {
+	// arm64:-"LDP"
+	x := s[0]
+	if len(s) > 1 {
+		// arm64:-"LDP"
+		x += s[1]
+	}
+	return x
+}
+
 // ---------------------------------- //
 //    Arm64 double-register stores    //
 // ---------------------------------- //

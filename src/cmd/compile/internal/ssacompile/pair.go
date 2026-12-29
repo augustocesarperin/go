@@ -6,6 +6,7 @@ package ssacompile
 
 import (
 	"slices"
+	"strings"
 
 	"cmd/compile/internal/ir"
 	"cmd/compile/internal/ssa"
@@ -212,8 +213,11 @@ func pairLoads(f *ssa.Func) {
 	}
 
 	// Try to pair a load with a load from a subsequent block.
-	// Note that this is always safe to do if the memory arguments match.
-	// (But see the memory barrier case below.)
+	// If the memory arguments match, the moved load gets the same value.
+	// But if b has other successors, the moved load now also runs when
+	// the program would not have run it, for instance before the bounds
+	// check that guards it. That is only ok if it can't fault.
+	// (Also see the memory barrier case below.)
 	type nextBlockKey struct {
 		op     ssaop.Op
 		ptr    ssa.ID
@@ -254,6 +258,9 @@ func pairLoads(f *ssa.Func) {
 				if !offsetOk(v.Aux, v.AuxInt, info.width) {
 					continue // not advisable
 				}
+				if len(b.Succs) > 1 && !loadInObject(v, info.width) {
+					continue // might fault
+				}
 				nextBlock[nextBlockKey{op: v.Op, ptr: v.Args[0].ID, mem: v.Args[1].ID, auxInt: v.AuxInt, aux: v.Aux}] = v
 			}
 		}
@@ -271,6 +278,11 @@ func pairLoads(f *ssa.Func) {
 			}
 			if !offsetOk(x.Aux, x.AuxInt, info.width) {
 				continue // not advisable
+			}
+			if len(b.Succs) > 1 && x.AuxInt < 0 {
+				// x does not show that its pointer is valid.
+				// It might point just past the end of an object.
+				continue
 			}
 			key := nextBlockKey{op: x.Op, ptr: x.Args[0].ID, mem: x.Args[1].ID, auxInt: x.AuxInt + info.width, aux: x.Aux}
 			if y := nextBlock[key]; y != nil {
@@ -307,6 +319,42 @@ func pairLoads(f *ssa.Func) {
 			}
 		}
 	}
+}
+
+// loadInObject reports whether v, a load of width bytes, is known to
+// read only memory that belongs to the object its pointer refers to.
+// Such a load can't fault if the pointer is valid, which we know if
+// another load using the same pointer is executed anyway.
+func loadInObject(v *ssa.Value, width int64) bool {
+	ptr, off := v.Args[0], v.AuxInt
+	if off < 0 {
+		return false
+	}
+	switch aux := v.Aux.(type) {
+	case nil:
+	case *ir.Name:
+		// Stack slot.
+		return off+width <= aux.Type().Size()
+	default:
+		// We don't know the size of globals here.
+		return false
+	}
+	if ptr.Type.IsUnsafePtr() {
+		// Generated equality functions take pointers to two complete
+		// objects, and only load from fields of those objects.
+		return ptr.Op == ssaop.OpArgIntReg && strings.HasPrefix(v.Block.Func.Name, ".eq.")
+	}
+	if !ptr.Type.IsPtr() {
+		return false
+	}
+	// A pointer to a slice element has the type of a single element,
+	// so this rejects loads of the elements that follow it.
+	// Don't trust the size of very large types. Code that predates
+	// unsafe.Slice uses (*[1 << 30]T)(p)[:n:n] to make a slice of
+	// memory that is much smaller than the array type.
+	const maxSize = 4096
+	size := ptr.Type.Elem().Size()
+	return off+width <= size && size <= maxSize
 }
 
 func memoryBarrierTest(b *ssa.Block) bool {
